@@ -313,13 +313,12 @@ local function refresh_tab(tab_idx, cwd)
 		:output()
 end
 
--- Parse rsync --info=progress2 output line
+-- Parse rsync --progress output segment
 -- Format: "  1,234,567  50%  123.45MB/s    0:00:10"
 local function parse_rsync_progress(line)
 	if not line then
 		return nil
 	end
-	-- Match percentage from progress2 output
 	local percent = line:match("(%d+)%%")
 	local speed = line:match("([%d%.]+[KMG]?B/s)")
 	local eta = line:match("(%d+:%d+:%d+)")
@@ -331,6 +330,22 @@ local function parse_rsync_progress(line)
 		}
 	end
 	return nil
+end
+
+-- Process a chunk of rsync output, parsing each segment separated by \r or \n
+-- Returns the last valid progress found (if any) and updates via callback
+local function process_rsync_chunk(chunk, last_percent, on_progress)
+	if not chunk then
+		return last_percent
+	end
+	for segment in chunk:gmatch("[^\r\n]+") do
+		local progress = parse_rsync_progress(segment)
+		if progress and progress.percent ~= last_percent then
+			last_percent = progress.percent
+			on_progress(progress)
+		end
+	end
+	return last_percent
 end
 
 -- Run rsync with progress streaming
