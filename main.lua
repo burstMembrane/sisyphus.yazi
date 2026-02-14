@@ -50,12 +50,15 @@ function Pane:build(tab, pane_num, is_active)
 		Tab:new(self._chunks[2], tab),
 	}
 
+
+
 	if is_active then
+		local border_style = th.mgr.border_style
 		self._base = ya.list_merge(self._base or {}, {
 			ui.Border(ui.Edge.ALL)
 				:area(self._area)
 				:type(ui.Border.ROUNDED)
-				:style(th.mgr.border_style),
+				:style(border_style),
 		})
 	end
 end
