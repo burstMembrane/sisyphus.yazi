@@ -52,7 +52,57 @@ Defined in `yazi/keymap.toml`:
 
 ### Sync vs Async Context
 - Use `--- @sync entry` annotation for synchronous execution (access to `cx` context)
-- Async context required for: `fs.*` operations, `Command():output()`, `ya.input()`, `ya.confirm()`, `ya.which()`
+- Async context required for: `fs.*` operations, `Command():output()`, `ya.input()`, `ya.confirm()`, `ya.which()`, `ya.sleep()`
+
+### Pattern: Async Loop with Sync UI Updates
+
+When you need an async loop (e.g., animation, polling) that updates the UI, wrap state updates in `ya.sync()` functions. The async function calls the sync wrappers, which handle context switching:
+
+```lua
+-- Sync wrapper for state updates (called from async context)
+local update_progress = ya.sync(function(state, progress)
+    state.my_progress = progress
+    ui.render()  -- Must be in sync context
+end)
+
+local get_progress = ya.sync(function(state)
+    return state.my_progress
+end)
+
+-- Async function with loop (called from entry)
+local function run_animated_task()
+    for percent = 0, 100, 2 do
+        -- Check for cancellation (sync call)
+        local current = get_progress()
+        if current and current.cancelled then
+            return
+        end
+
+        -- Update UI (sync call from async context)
+        update_progress({
+            visible = true,
+            percent = percent,
+            detail = "Processing...",
+        })
+
+        ya.sleep(0.1)  -- Async - yields to event loop
+    end
+
+    update_progress({ visible = false })
+end
+
+-- Entry point (async by default)
+local function entry(_, job)
+    if job.args[1] == "animate" then
+        run_animated_task()  -- Call async function
+    end
+end
+```
+
+**Key points:**
+- `ya.sync()` wrappers switch to sync context for `ui.render()` and state access
+- `ya.sleep()` is async and yields control, allowing UI to refresh
+- The async outer function orchestrates the loop, calling sync helpers as needed
 
 ### Key APIs for This Plugin
 

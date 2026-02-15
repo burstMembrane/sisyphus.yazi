@@ -20,6 +20,128 @@ local clear_progress = ya.sync(function(state)
 	ui.render()
 end)
 
+-- Demo progress state management (sync context)
+local update_demo_progress = ya.sync(function(state, progress)
+	state.demo_progress = progress
+	ui.render()
+end)
+
+local get_demo_progress = ya.sync(function(state)
+	return state.demo_progress
+end)
+
+-- Run animated demo progress (async)
+local function run_progress_demo()
+	-- Check if already running - toggle off
+	local current = get_demo_progress()
+	if current and current.visible then
+		update_demo_progress({ visible = false })
+		return
+	end
+
+	-- Simulated file names
+	local files = {
+		"documents.tar.gz",
+		"photos_backup.zip",
+		"project_src.tar",
+		"database.sql",
+		"videos_2024.mp4",
+	}
+
+	-- Animate from 0 to 100%
+	for percent = 0, 100, 2 do
+		-- Check if cancelled
+		local state = get_demo_progress()
+		if state and state.visible == false then
+			return
+		end
+
+		local speed = string.format("%.1f MB/s", 8.0 + math.random() * 20)
+		local eta = string.format("0:%02d:%02d", math.floor((100 - percent) / 10), math.random(0, 59))
+		local file = files[(math.floor(percent / 20) % #files) + 1]
+
+		update_demo_progress({
+			visible = true,
+			title = "Syncing: " .. file,
+			percent = percent,
+			detail = speed .. "  ETA " .. eta,
+		})
+
+		ya.sleep(0.1)
+	end
+
+	-- Show complete briefly
+	update_demo_progress({
+		visible = true,
+		title = "Complete!",
+		percent = 100,
+		detail = "5 files transferred",
+	})
+	ya.sleep(1.5)
+	update_demo_progress({ visible = false })
+end
+
+---------------------------------------------------------------------------
+-- Progress Overlay Component (floating window)
+---------------------------------------------------------------------------
+
+local ProgressOverlay = { _id = "sisyphus_progress" }
+
+function ProgressOverlay:new(area)
+	local me = setmetatable({ _area = area }, { __index = self })
+	me:layout()
+	return me
+end
+
+function ProgressOverlay:layout()
+	-- Center a 60x10 box (wider and taller for header)
+	local w, h = 60, 10
+	self._box = ui.Rect {
+		x = math.floor((self._area.w - w) / 2),
+		y = math.floor((self._area.h - h) / 2),
+		w = w,
+		h = h,
+	}
+end
+
+function ProgressOverlay:reflow()
+	return { self }
+end
+
+function ProgressOverlay:redraw()
+	local progress = SISYPHUS_STATE and SISYPHUS_STATE.demo_progress
+	if not progress or not progress.visible then
+		return {}
+	end
+
+	local inner = self._box:pad(ui.Pad(1, 2, 1, 2))
+	return {
+		ui.Clear(self._box),
+		ui.Border(ui.Edge.ALL):area(self._box):type(ui.Border.ROUNDED),
+		-- Header (bold) - operation and src -> dest
+		ui.Text(ui.Line { ui.Span(progress.header or ""):bold() }):area(ui.Rect {
+			x = inner.x, y = inner.y, w = inner.w, h = 1,
+		}):align(ui.Align.CENTER),
+		-- Current file being transferred
+		ui.Text(progress.title or ""):area(ui.Rect {
+			x = inner.x, y = inner.y + 2, w = inner.w, h = 1,
+		}):align(ui.Align.CENTER),
+		-- Progress bar
+		ui.Gauge()
+			:area(ui.Rect { x = inner.x, y = inner.y + 4, w = inner.w, h = 1 })
+			:percent(math.min(progress.percent or 0, 100))
+			:label(string.format("%d", progress.percent or 0)),
+		-- Detail line (file count, bytes)
+		ui.Text(progress.detail or ""):area(ui.Rect {
+			x = inner.x, y = inner.y + 6, w = inner.w, h = 1,
+		}):align(ui.Align.CENTER),
+	}
+end
+
+---------------------------------------------------------------------------
+-- Pane Components
+---------------------------------------------------------------------------
+
 -- Pane: renders a single pane with header + file list
 local Pane = { _id = "sisyphus_pane" }
 
@@ -316,95 +438,167 @@ local function refresh_tab(tab_idx, cwd)
 		:output()
 end
 
--- Parse rsync --progress output segment
--- Format: "  1,234,567  50%  123.45MB/s    0:00:10"
-local function parse_rsync_progress(line)
+-- Parse rsync --info=progress2 output segment
+-- Format: "  1,234,567,890  45%   12.34MB/s    0:01:23 (xfr#5, to-chk=10/20)"
+-- Returns: { bytes, percent, speed, eta, files_done, files_remaining, files_total }
+local function parse_rsync_progress2(line)
 	if not line then
 		return nil
 	end
+
 	local percent = line:match("(%d+)%%")
+	if not percent then
+		return nil
+	end
+
 	local speed = line:match("([%d%.]+[KMG]?B/s)")
 	local eta = line:match("(%d+:%d+:%d+)")
-	if percent then
-		return {
-			percent = tonumber(percent),
-			speed = speed or "",
-			eta = eta or "",
-		}
+
+	-- Parse bytes (with commas): "  1,234,567,890  45%"
+	local bytes_str = line:match("^%s*([%d,]+)%s+%d+%%")
+	local bytes = bytes_str and tonumber(bytes_str:gsub(",", "")) or nil
+
+	-- Parse file counts: "(xfr#5, to-chk=10/20)" or "(xfr#5, ir-chk=10/20)"
+	local files_done = line:match("xfr#(%d+)")
+	local files_remaining, files_total = line:match("to%-chk=(%d+)/(%d+)")
+	if not files_remaining then
+		files_remaining, files_total = line:match("ir%-chk=(%d+)/(%d+)")
 	end
-	return nil
+
+	return {
+		percent = tonumber(percent),
+		speed = speed or "",
+		eta = eta or "",
+		bytes = bytes,
+		files_done = tonumber(files_done) or 0,
+		files_remaining = tonumber(files_remaining),
+		files_total = tonumber(files_total),
+	}
 end
 
--- Process a chunk of rsync output, parsing each segment separated by \r or \n
--- Returns the last valid progress found (if any) and updates via callback
-local function process_rsync_chunk(chunk, last_percent, on_progress)
-	if not chunk then
-		return last_percent
+-- Format bytes as human-readable string
+local function format_bytes(bytes)
+	if not bytes then
+		return "?"
 	end
-	for segment in chunk:gmatch("[^\r\n]+") do
-		local progress = parse_rsync_progress(segment)
-		if progress and progress.percent ~= last_percent then
-			last_percent = progress.percent
-			on_progress(progress)
+	if bytes < 1024 then
+		return string.format("%d B", bytes)
+	elseif bytes < 1024 * 1024 then
+		return string.format("%.1f KB", bytes / 1024)
+	elseif bytes < 1024 * 1024 * 1024 then
+		return string.format("%.1f MB", bytes / (1024 * 1024))
+	else
+		return string.format("%.2f GB", bytes / (1024 * 1024 * 1024))
+	end
+end
+
+-- Run rsync with progress streaming using --out-format
+-- Follows the same sync/async pattern as run_progress_demo()
+-- extra_flags: optional table of additional rsync flags (e.g., {"--remove-source-files"})
+-- src_name: source file/folder name for display
+-- dest_path: destination path for display
+local function run_rsync_with_progress(args, title, src_name, dest_path, extra_flags)
+	ya.dbg("sisyphus: run_rsync_with_progress called")
+
+	-- Build rsync command args
+	-- Use --out-format for structured file events (newline-based)
+	-- Format: %i|%l|%f = itemize|length|filename
+	local rsync_args = { "-ah", "--out-format=%i|%l|%f" }
+	if extra_flags then
+		for _, flag in ipairs(extra_flags) do
+			table.insert(rsync_args, flag)
 		end
 	end
-	return last_percent
-end
-
--- Run rsync with progress streaming
--- extra_flags: optional table of additional rsync flags (e.g., {"--remove-source-files"})
-local function run_rsync_with_progress(args, title, _, extra_flags)
-	-- Use --progress (not --info=progress2) to get newline-separated output
-	local cmd = Command("rsync"):arg({ "-ah", "--progress" })
-	if extra_flags then
-		cmd = cmd:arg(extra_flags)
+	for _, arg in ipairs(args) do
+		table.insert(rsync_args, arg)
 	end
-	local child, err = cmd
-		:arg(args)
-		:stdout(Command.PIPED)
-		:stderr(Command.PIPED)
-		:spawn()
+
+	ya.dbg("sisyphus: spawning rsync with args: " .. table.concat(rsync_args, " "))
+
+	local child, err = Command("rsync"):arg(rsync_args):stdout(Command.PIPED):stderr(Command.PIPED):spawn()
+	ya.dbg("sisyphus: spawn() returned, child=" .. tostring(child) .. " err=" .. tostring(err))
 
 	if not child then
+		ya.dbg("sisyphus: failed to spawn rsync: " .. tostring(err))
 		return false, "Failed to spawn rsync: " .. tostring(err)
 	end
 
-	-- Show initial status in statusline
-	update_progress({ status = "starting...", title = title })
+	ya.dbg("sisyphus: rsync spawned successfully, showing overlay")
 
-	local last_percent = nil
+	-- Initial state (sync call from async context)
+	update_demo_progress({
+		visible = true,
+		header = title .. ": " .. (src_name or "files") .. " -> " .. (dest_path or "dest"),
+		title = "Starting...",
+		percent = 0,
+		detail = "",
+	})
 
-	-- Read output line by line - --progress outputs newlines
+	local last_percent = -1
+	local read_count = 0
+
+	-- Read lines - --out-format output goes to stdout (event=0)
+	-- Format: "%i|%l|%f" = itemize|length|filename
+	local files_done = 0
+	local bytes_done = 0
+	local current_file = ""
+
 	while true do
 		local line, event = child:read_line()
-		if event == 0 and line then
-			-- stdout - parse progress
-			local progress = parse_rsync_progress(line)
-			if progress and progress.percent ~= last_percent then
-				last_percent = progress.percent
-				update_progress({
-					percent = progress.percent,
-					speed = progress.speed,
-					eta = progress.eta,
-					title = title,
+		read_count = read_count + 1
+
+		if read_count <= 10 or read_count % 50 == 0 then
+			ya.dbg("sisyphus: read #" .. read_count .. " event=" .. tostring(event) .. " line=" .. tostring(line and line:sub(1, 60) or "nil"))
+		end
+
+		if event == 2 then
+			-- EOF
+			ya.dbg("sisyphus: EOF after " .. read_count .. " reads, files_done=" .. files_done)
+			break
+		elseif event == 0 and line then
+			-- stdout: --out-format output
+			-- Parse: ">f++++++++++|21049|path/to/file"
+			local itemize, length, filepath = line:match("^([^|]+)|(%d+)|(.+)$")
+
+			if itemize and length and filepath then
+				files_done = files_done + 1
+				bytes_done = bytes_done + tonumber(length)
+				current_file = filepath:match("([^/]+)$") or filepath
+
+				ya.dbg("sisyphus: file #" .. files_done .. " " .. current_file .. " (" .. length .. " bytes)")
+
+				update_demo_progress({
+					visible = true,
+					header = title .. ": " .. (src_name or "files") .. " -> " .. (dest_path or "dest"),
+					title = current_file:sub(1, 35),
+					percent = files_done,  -- Use file count as progress indicator
+					detail = files_done .. " files, " .. format_bytes(bytes_done),
 				})
 			end
-		elseif event ~= 0 and event ~= 1 then
-			-- EOF or error
-			break
 		end
-		-- event 1 = stderr, ignore
+		-- event == 1 is stderr (stats), ignore
 	end
 
-	-- Wait for process to finish and clear progress
+	-- Wait for process to finish
+	ya.dbg("sisyphus: waiting for rsync to finish")
 	local status = child:wait()
-	clear_progress()
+	ya.dbg("sisyphus: rsync finished, success=" .. tostring(status and status.success))
 
+	-- Show completion briefly (sync call + async sleep)
 	if status and status.success then
-		return true, nil
-	else
-		return false, "rsync failed"
+		update_demo_progress({
+			visible = true,
+			title = "Complete!",
+			percent = 100,
+			detail = "",
+		})
+		ya.sleep(1.0)
 	end
+
+	-- Hide overlay (sync call)
+	update_demo_progress({ visible = false })
+
+	return status and status.success, status and not status.success and "rsync failed" or nil
 end
 
 -- Get copy/move context: enabled state, selected files, destination, and tab info
@@ -412,11 +606,13 @@ local get_copy_context = ya.sync(function()
 	local tab = cx.active
 	local files = {}
 
-	if #tab.selected > 0 then
-		for _, url in ipairs(tab.selected) do
-			table.insert(files, tostring(url))
-		end
-	elseif tab.current.hovered then
+	-- tab.selected is an iterator in yazi 0.4+, use pairs() not ipairs()
+	for url in pairs(tab.selected) do
+		table.insert(files, tostring(url))
+	end
+
+	-- If no selection, use hovered file
+	if #files == 0 and tab.current.hovered then
 		files = { tostring(tab.current.hovered.url) }
 	end
 
@@ -482,7 +678,13 @@ local function entry(_, job)
 		end
 		table.insert(args, ctx.dest .. "/")
 
-		local success, err = run_rsync_with_progress(args, title, #ctx.files)
+		-- Get display names
+		local src_name = #ctx.files == 1
+			and (ctx.files[1]:match("([^/]+)$") or ctx.files[1])
+			or (#ctx.files .. " items")
+		local dest_name = ctx.dest:match("([^/]+)$") or ctx.dest
+
+		local success, err = run_rsync_with_progress(args, title, src_name, dest_name, nil)
 		if success then
 			ya.notify({ title = "sisyphus", content = "Copy complete", timeout = 2, level = "info" })
 			-- Refresh destination pane only, then switch back to source
@@ -511,7 +713,13 @@ local function entry(_, job)
 		end
 		table.insert(args, ctx.dest .. "/")
 
-		local success, err = run_rsync_with_progress(args, title, #ctx.files, { "--remove-source-files" })
+		-- Get display names
+		local src_name = #ctx.files == 1
+			and (ctx.files[1]:match("([^/]+)$") or ctx.files[1])
+			or (#ctx.files .. " items")
+		local dest_name = ctx.dest:match("([^/]+)$") or ctx.dest
+
+		local success, err = run_rsync_with_progress(args, title, src_name, dest_name, { "--remove-source-files" })
 		if success then
 			ya.notify({ title = "sisyphus", content = "Move complete", timeout = 2, level = "info" })
 			-- Refresh both panes (source file removed, dest file added)
@@ -520,10 +728,12 @@ local function entry(_, job)
 		else
 			ya.notify({ title = "sisyphus", content = "Move failed: " .. tostring(err), timeout = 5, level = "error" })
 		end
+	elseif action == "progress_demo" then
+		run_progress_demo()
 	else
 		ya.notify({
 			title = "sisyphus",
-			content = "Commands: toggle [src] [dest], switch, copy, move",
+			content = "Commands: toggle, switch, copy, move, progress_demo",
 			timeout = 5,
 			level = "info",
 		})
@@ -563,11 +773,14 @@ local function setup(state, opts)
 	ya.dbg("sisyphus: plugin loaded")
 	state.bookmarks = opts and opts.bookmarks or {}
 
-	-- Store state reference globally for status badge access
+	-- Store state reference globally for status badge and overlay access
 	SISYPHUS_STATE = state
 
 	-- Register rsync progress badge in status bar (left side, after name)
 	Status:children_add(rsync_status_badge, 4000, Status.LEFT)
+
+	-- Register progress overlay as Modal child (renders on top)
+	Modal:children_add(ProgressOverlay, 500)
 end
 
 return { entry = entry, setup = setup }
