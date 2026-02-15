@@ -94,8 +94,8 @@ function ProgressOverlay:new(area)
 end
 
 function ProgressOverlay:layout()
-	-- Center a 60x10 box (wider and taller for header)
-	local w, h = 60, 10
+	-- Center a 60x12 box (wider and taller for header + ETA)
+	local w, h = 60, 12
 	self._box = ui.Rect {
 		x = math.floor((self._area.w - w) / 2),
 		y = math.floor((self._area.h - h) / 2),
@@ -130,10 +130,14 @@ function ProgressOverlay:redraw()
 		ui.Gauge()
 			:area(ui.Rect { x = inner.x, y = inner.y + 4, w = inner.w, h = 1 })
 			:percent(math.min(progress.percent or 0, 100))
-			:label(string.format("%d", progress.percent or 0)),
+			:label(string.format("%d%%", progress.percent or 0)),
 		-- Detail line (file count, bytes)
 		ui.Text(progress.detail or ""):area(ui.Rect {
 			x = inner.x, y = inner.y + 6, w = inner.w, h = 1,
+		}):align(ui.Align.CENTER),
+		-- ETA line
+		ui.Text(progress.eta or ""):area(ui.Rect {
+			x = inner.x, y = inner.y + 8, w = inner.w, h = 1,
 		}):align(ui.Align.CENTER),
 	}
 end
@@ -476,6 +480,22 @@ local function parse_rsync_progress2(line)
 	}
 end
 
+-- Format seconds as MM:SS or HH:MM:SS
+local function format_eta(seconds)
+	if not seconds or seconds < 0 then
+		return "--:--"
+	end
+	seconds = math.floor(seconds)
+	if seconds < 3600 then
+		return string.format("%d:%02d", math.floor(seconds / 60), seconds % 60)
+	else
+		local hours = math.floor(seconds / 3600)
+		local mins = math.floor((seconds % 3600) / 60)
+		local secs = seconds % 60
+		return string.format("%d:%02d:%02d", hours, mins, secs)
+	end
+end
+
 -- Format bytes as human-readable string
 local function format_bytes(bytes)
 	if not bytes then
@@ -499,6 +519,37 @@ end
 -- dest_path: destination path for display
 local function run_rsync_with_progress(args, title, src_name, dest_path, extra_flags)
 	ya.dbg("sisyphus: run_rsync_with_progress called")
+
+	-- Show initial overlay
+	update_demo_progress({
+		visible = true,
+		header = title .. ": " .. (src_name or "files") .. " -> " .. (dest_path or "dest"),
+		title = "Calculating...",
+		percent = 0,
+		detail = "Scanning files",
+	})
+
+	-- Dry-run first to get total file count and bytes
+	local dry_args = { "-ah", "--dry-run", "--out-format=%l" }
+	for _, arg in ipairs(args) do
+		table.insert(dry_args, arg)
+	end
+
+	ya.dbg("sisyphus: dry-run to count files")
+	local dry_output, dry_err = Command("rsync"):arg(dry_args):stdout(Command.PIPED):stderr(Command.NULL):output()
+
+	local total_files = 0
+	local total_bytes = 0
+	if dry_output and dry_output.stdout then
+		for line in dry_output.stdout:gmatch("[^\r\n]+") do
+			local bytes = tonumber(line)
+			if bytes then
+				total_files = total_files + 1
+				total_bytes = total_bytes + bytes
+			end
+		end
+	end
+	ya.dbg("sisyphus: dry-run found " .. total_files .. " files, " .. total_bytes .. " bytes")
 
 	-- Build rsync command args
 	-- Use --out-format for structured file events (newline-based)
@@ -525,24 +576,24 @@ local function run_rsync_with_progress(args, title, src_name, dest_path, extra_f
 
 	ya.dbg("sisyphus: rsync spawned successfully, showing overlay")
 
-	-- Initial state (sync call from async context)
+	-- Update overlay for transfer start
 	update_demo_progress({
 		visible = true,
 		header = title .. ": " .. (src_name or "files") .. " -> " .. (dest_path or "dest"),
-		title = "Starting...",
+		title = "Starting transfer...",
 		percent = 0,
-		detail = "",
+		detail = total_files .. " files, " .. format_bytes(total_bytes) .. " total",
 	})
 
-	local last_percent = -1
 	local read_count = 0
-
-	-- Read lines - --out-format output goes to stdout (event=0)
-	-- Format: "%i|%l|%f" = itemize|length|filename
 	local files_done = 0
 	local bytes_done = 0
 	local current_file = ""
+	local header = title .. ": " .. (src_name or "files") .. " -> " .. (dest_path or "dest")
+	local start_time = ya.time()
 
+	-- Read lines - --out-format output goes to stdout (event=0)
+	-- Format: "%i|%l|%f" = itemize|length|filename
 	while true do
 		local line, event = child:read_line()
 		read_count = read_count + 1
@@ -565,14 +616,37 @@ local function run_rsync_with_progress(args, title, src_name, dest_path, extra_f
 				bytes_done = bytes_done + tonumber(length)
 				current_file = filepath:match("([^/]+)$") or filepath
 
-				ya.dbg("sisyphus: file #" .. files_done .. " " .. current_file .. " (" .. length .. " bytes)")
+				-- Calculate percentage based on bytes (more accurate) or files
+				local percent = 0
+				if total_bytes > 0 then
+					percent = math.floor((bytes_done / total_bytes) * 100)
+				elseif total_files > 0 then
+					percent = math.floor((files_done / total_files) * 100)
+				end
+
+				-- Calculate ETA, speed, and elapsed based on transfer rate
+				local elapsed = ya.time() - start_time
+				local eta_str = ""
+				local speed_str = ""
+				local elapsed_str = format_eta(elapsed)
+				if elapsed > 0.5 and bytes_done > 0 then
+					local rate = bytes_done / elapsed
+					speed_str = string.format("%.1f MB/s", rate / (1024 * 1024))
+					if total_bytes > bytes_done then
+						local remaining = (total_bytes - bytes_done) / rate
+						eta_str = "ETA " .. format_eta(remaining)
+					end
+				end
 
 				update_demo_progress({
 					visible = true,
-					header = title .. ": " .. (src_name or "files") .. " -> " .. (dest_path or "dest"),
-					title = current_file:sub(1, 35),
-					percent = files_done,  -- Use file count as progress indicator
-					detail = files_done .. " files, " .. format_bytes(bytes_done),
+					header = header,
+					title = current_file:sub(1, 40),
+					percent = percent,
+					detail = string.format("%d/%d files, %s/%s",
+						files_done, total_files,
+						format_bytes(bytes_done), format_bytes(total_bytes)),
+					eta = speed_str .. "  " .. elapsed_str .. " elapsed" .. (eta_str ~= "" and "  " .. eta_str or ""),
 				})
 			end
 		end
