@@ -15,9 +15,10 @@ tail:
 tail-all:
 	tail -f $(LOG_FILE)
 
-# Symlink plugin to yazi plugins directory
+# Symlink plugin to yazi plugins directory (replaces any existing install)
 link:
-	ln -sf $(CURDIR) $(PLUGIN_DIR)
+	rm -rf $(PLUGIN_DIR)
+	ln -s $(CURDIR) $(PLUGIN_DIR)
 
 # Remove plugin symlink
 unlink:
