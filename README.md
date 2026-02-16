@@ -9,13 +9,13 @@ A [yazi](https://yazi-rs.github.io/) plugin.
 ## Installation
 
 ```bash
-ya pack -a <username>/sisyphus
+ya pack -a burstMembrane/sisyphus
 ```
 
 Or manually clone to your yazi plugins directory:
 
 ```bash
-git clone https://github.com/<username>/sisyphus.yazi.git ~/.config/yazi/plugins/sisyphus.yazi
+git clone https://github.com/burstMembrane/sisyphus.yazi.git ~/.config/yazi/plugins/sisyphus.yazi
 ```
 
 ## Configuration
