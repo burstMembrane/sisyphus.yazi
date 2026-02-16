@@ -9,7 +9,7 @@ A [yazi](https://yazi-rs.github.io/) plugin.
 ## Installation
 
 ```bash
-ya pack -a burstMembrane/sisyphus
+ya pkg add burstMembrane/sisyphus
 ```
 
 Or manually clone to your yazi plugins directory:
